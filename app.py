@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from profiles import ProfileError, ProfileStore
-from signing import IsMpt, LocalSigner, SigningError, sign_batch
+from signing_queue import SigningTask, run_signing_queue
 
 
 TITLE = "Подписание актов ИС МПТ"
@@ -144,7 +144,7 @@ class ProfileDialog:
                 self.error.set("Введите пароль ЭЦП.")
                 return
             self.close()
-            self.app.start_signing("Разовое подписание", filename, lambda: password)
+            self.app.start_signing((SigningTask("Разовое подписание", filename, lambda: password),))
             return
         try:
             profile = self.app.store.save(self.name.get(), self.path.get(), self.password.get(), self.profile)
@@ -172,7 +172,7 @@ class SigningApp:
         except ProfileError as error:
             self.store = None
             self.store_error = str(error)
-        self.selected = None
+        self.selected = ()
         self.profile_name = tk.StringVar(root)
         self.profile_path = tk.StringVar(root)
         self.result_title = tk.StringVar(root, "Подписание ещё не запускалось")
@@ -215,16 +215,26 @@ class SigningApp:
         self.profile_list = tk.Listbox(
             list_panel, bg=NAV, fg=NAV_TEXT, selectbackground="#2E5D7C", selectforeground="#FFFFFF",
             disabledforeground=NAV_MUTED, font=(FONT, 11), highlightthickness=0, relief="flat",
-            activestyle="none", exportselection=False,
+            activestyle="none", exportselection=False, selectmode="multiple",
         )
         scroll = ttk.Scrollbar(list_panel, style="Nav.Vertical.TScrollbar", command=self.profile_list.yview)
-        self.profile_list.configure(yscrollcommand=scroll.set)
         self.profile_list.grid(row=0, column=0, sticky="nsew")
         scroll.grid(row=0, column=1, sticky="ns")
+
+        def adjust_scroll(first, last):
+            scroll.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                scroll.grid_remove()
+            else:
+                scroll.grid()
+
+        self.profile_list.configure(yscrollcommand=adjust_scroll)
         self.profile_list.bind("<<ListboxSelect>>", self.selection_changed)
         self.empty_list = label(list_panel, "Профилей пока нет", bg=NAV, fg=NAV_MUTED)
+        label(sidebar, "Нажимайте на профили, чтобы включить их в очередь.", bg=NAV, fg=NAV_MUTED,
+              wraplength=206).grid(row=5, column=0, sticky="w", padx=23, pady=(10, 2))
         label(sidebar, "Пароли защищены Windows", bg=NAV, fg=NAV_MUTED).grid(
-            row=5, column=0, sticky="w", padx=23, pady=(10, 19),
+            row=6, column=0, sticky="w", padx=23, pady=(4, 19),
         )
 
     def build_workspace(self):
@@ -240,14 +250,14 @@ class SigningApp:
         profile_card = card(main)
         profile_card.grid(row=2, column=0, sticky="ew", pady=(0, 15))
         profile_card.columnconfigure(0, weight=1)
-        label(profile_card, "Выбранный профиль", fg=MUTED, weight="bold").grid(
+        label(profile_card, "Профили для подписания", fg=MUTED, weight="bold").grid(
             row=0, column=0, columnspan=2, sticky="w", padx=22, pady=(17, 4),
         )
         self.active_name = label(profile_card, textvariable=self.profile_name, size=18, weight="bold", wraplength=385)
         self.active_name.grid(row=1, column=0, sticky="w", padx=(22, 10), pady=(0, 4))
         tools = tk.Frame(profile_card, bg=CARD)
         tools.grid(row=1, column=1, sticky="e", padx=(0, 20))
-        self.edit_button = ttk.Button(tools, text="Изменить", command=lambda: self.open_profile(self.selected))
+        self.edit_button = ttk.Button(tools, text="Изменить", command=self.edit_profile)
         self.edit_button.pack(side="left", padx=(0, 6))
         self.remove_button = ttk.Button(tools, text="Удалить", command=self.remove_profile)
         self.remove_button.pack(side="left")
@@ -301,27 +311,37 @@ class SigningApp:
             self.profile_list.selection_set(index)
             self.profile_list.see(index)
             self.empty_list.grid_remove()
-            self.selected = items[index]
+            self.selected = (items[index],)
         else:
             self.empty_list.grid(row=0, column=0, sticky="nw", padx=5, pady=4)
-            self.selected = None
+            self.selected = ()
         self.refresh_selection()
 
     def selection_changed(self, event=None):
         indexes = self.profile_list.curselection()
-        if not self.running and indexes and self.store:
-            self.selected = self.store.profiles[indexes[0]]
+        if not self.running and self.store:
+            self.selected = tuple(self.store.profiles[index] for index in indexes)
             self.refresh_selection()
 
     def refresh_selection(self):
-        self.profile_name.set(self.selected.name if self.selected else "Выберите профиль ЭЦП")
-        self.profile_path.set(
-            self.selected.key_path if self.selected else
-            self.store_error or "Добавьте профиль с ключом и паролем, чтобы начать подписание."
-        )
-        allowed = self.selected is not None and not self.running
-        for button in (self.edit_button, self.remove_button, self.sign_button):
-            button.state(["!disabled" if allowed else "disabled"])
+        count = len(self.selected)
+        if count == 1:
+            self.profile_name.set(self.selected[0].name)
+            self.profile_path.set(self.selected[0].key_path)
+        elif count > 1:
+            self.profile_name.set(f"Профилей в очереди · {count}")
+            names = " → ".join(profile.name for profile in self.selected[:4])
+            suffix = f" → ещё {count - 4}" if count > 4 else ""
+            self.profile_path.set(names + suffix)
+        else:
+            self.profile_name.set("Выберите профили ЭЦП")
+            self.profile_path.set(self.store_error or (
+                "Нажимайте на профили слева, чтобы выбрать их по списку."
+                if self.store and self.store.profiles else "Добавьте профиль с ключом и паролем."
+            ))
+        self.sign_button.state(["!disabled" if count and not self.running else "disabled"])
+        for button in (self.edit_button, self.remove_button):
+            button.state(["!disabled" if count == 1 and not self.running else "disabled"])
         self.add_button.state(["!disabled" if self.store is not None and not self.running else "disabled"])
         self.one_time_button.state(["disabled" if self.running else "!disabled"])
         self.profile_list.configure(state="disabled" if self.running else "normal")
@@ -330,10 +350,14 @@ class SigningApp:
         if not self.running and self.dialog is None and (self.store or one_time):
             self.dialog = ProfileDialog(self, profile, one_time=one_time)
 
+    def edit_profile(self):
+        if len(self.selected) == 1:
+            self.open_profile(self.selected[0])
+
     def remove_profile(self):
-        profile = self.selected
-        if self.running or not profile:
+        if self.running or len(self.selected) != 1:
             return
+        profile = self.selected[0]
         if messagebox.askyesno("Удалить профиль", f"Удалить профиль «{profile.name}»?", parent=self.root):
             try:
                 self.store.remove(profile)
@@ -343,44 +367,28 @@ class SigningApp:
             self.refresh_profiles()
 
     def start(self):
-        profile = self.selected
-        if profile:
-            self.start_signing(f"Профиль · {profile.name}", Path(profile.key_path), profile.password)
+        self.start_signing(tuple(
+            SigningTask(profile.name, Path(profile.key_path), profile.password) for profile in self.selected
+        ))
 
-    def start_signing(self, caption, key_path, get_password):
-        if self.running:
+    def start_signing(self, tasks):
+        if self.running or not tasks:
             return
         self.running = True
         self.refresh_selection()
         self.details_panel.grid_remove()
         self.result_heading.configure(fg=INK)
         self.status_label.configure(fg=MUTED)
-        self.result_title.set("Подключение")
-        self.result_profile.set(caption)
-        self.result_status.set("Открываю ключ ЭЦП…")
+        self.result_title.set("Подготовка очереди")
+        self.result_profile.set("")
+        self.result_status.set("Подготавливаю ключи ЭЦП…")
+        self.reset_details()
         self.bar.configure(value=0, maximum=1)
-        Thread(target=self.worker, args=(key_path, get_password), daemon=True).start()
+        self.queue_size = len(tasks)
+        Thread(target=run_signing_queue, args=(tasks, self.emit), daemon=True).start()
 
-    def worker(self, key_path, get_password):
-        signer = None
-        try:
-            if not key_path.is_file():
-                raise ProfileError("Файл ключа не найден. Укажите путь к файлу ЭЦП.")
-            signer = LocalSigner(key_path, get_password())
-            del get_password
-            result = sign_batch(IsMpt(signer), lambda kind, value: self.events.put((kind, value)))
-            event = ("done", result)
-        except (ProfileError, SigningError) as error:
-            event = ("error", str(error))
-        except Exception:
-            event = ("error", "Не удалось завершить проверку. Проверьте текущие статусы во входящих ИС МПТ.")
-        finally:
-            if signer is not None:
-                try:
-                    signer.close()
-                except OSError:
-                    pass
-        self.events.put(event)
+    def emit(self, kind, value):
+        self.events.put((kind, value))
 
     def refresh(self):
         while True:
@@ -390,39 +398,67 @@ class SigningApp:
                 break
             if kind == "status":
                 self.result_status.set(value)
+            elif kind == "profile":
+                index, total, name = value
+                self.result_title.set("Подключение")
+                caption = f"Профиль {index} из {total} · {name}" if total > 1 else name
+                self.result_profile.set(caption)
+                self.result_status.set("Открываю ключ ЭЦП…")
+                self.bar.configure(value=0, maximum=1)
             elif kind == "progress":
                 processed, total, text = value
                 self.bar.configure(value=processed, maximum=total)
                 self.result_title.set(f"Обработано {processed} из {total}")
                 self.result_status.set(text)
-            else:
-                self.finish(kind, value)
+            elif kind == "profile_done":
+                if self.queue_size > 1 or value.has_problem:
+                    self.append_outcome(value)
+            elif kind == "done":
+                self.finish(value)
         self.root.after(80, self.refresh)
 
-    def finish(self, kind, value):
-        self.running = False
-        self.refresh_selection()
-        if kind == "error":
-            self.result_heading.configure(fg=ERROR)
-            self.result_title.set("Подписание остановлено")
-            self.result_status.set(value)
-            return
-        if value.total == 0:
-            self.result_title.set("Подписание не требуется")
-            self.result_status.set("Входящих актов, ожидающих подтверждения, нет.")
-            return
-        self.bar.configure(value=value.confirmed, maximum=value.total)
-        self.result_title.set(f"Подписано {value.confirmed} из {value.total}")
-        if not value.errors:
-            self.result_heading.configure(fg=ACCENT)
-            self.result_status.set("ИС МПТ подтвердила статус «Подписан получателем» для всех актов.")
-            return
-        self.result_status.set("Для части актов результат не подтверждён. Причины указаны ниже.")
+    def reset_details(self):
         self.detail.configure(state="normal")
         self.detail.delete("1.0", "end")
-        self.detail.insert("1.0", "\n".join(value.errors))
         self.detail.configure(state="disabled")
+
+    def append_outcome(self, outcome):
+        value = outcome.result
+        if outcome.error:
+            lines = [f"{outcome.name} · {outcome.error}"]
+        elif value.total == 0:
+            lines = [f"{outcome.name} · нет ожидающих актов"]
+        else:
+            lines = [f"{outcome.name} · подписано {value.confirmed} из {value.total}", *value.errors]
+        self.detail.configure(state="normal")
+        self.detail.insert("end", "\n".join(lines) + "\n")
+        self.detail.configure(state="disabled")
+        self.detail.see("end")
         self.details_panel.grid()
+
+    def finish(self, outcomes):
+        self.running = False
+        self.refresh_selection()
+        results = [outcome.result for outcome in outcomes if outcome.result is not None]
+        total = sum(result.total for result in results)
+        confirmed = sum(result.confirmed for result in results)
+        problem_count = sum(outcome.has_problem for outcome in outcomes)
+        if len(outcomes) > 1:
+            self.result_profile.set(f"Профилей обработано · {len(outcomes)} из {len(outcomes)}")
+            self.bar.configure(value=len(outcomes), maximum=len(outcomes))
+        else:
+            self.bar.configure(value=confirmed, maximum=max(1, total))
+        if problem_count:
+            self.result_heading.configure(fg=ERROR)
+            self.result_title.set(f"Подписано · {confirmed}" if confirmed else "Подписание завершилось с ошибками")
+            self.result_status.set(f"Профилей с ошибками или неподтверждёнными актами · {problem_count}.")
+        elif total == 0:
+            self.result_title.set("Подписание не требуется")
+            self.result_status.set("Входящих актов, ожидающих подтверждения, нет.")
+        else:
+            self.result_title.set(f"Подписано {confirmed} из {total}")
+            self.result_heading.configure(fg=ACCENT)
+            self.result_status.set("ИС МПТ подтвердила статус «Подписан получателем» для всех актов.")
 
     def close(self):
         if self.running:

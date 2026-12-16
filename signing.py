@@ -15,6 +15,8 @@ from uuid import UUID
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
+from signer_runtime import RuntimeSetupError, prepare_provider
+
 
 API_ROOT = "https://elk.prod.markirovka.ismet.kz/api/v3/true-api"
 AWAITING = 3
@@ -63,13 +65,25 @@ def find_ncalayer():
 
 class LocalSigner:
     def __init__(self, key_path, password):
-        java, provider = find_ncalayer()
-        classpath = os.pathsep.join((str(Path(__file__).resolve().parent), str(provider)))
+        application = Path(__file__).resolve().parent
+        portable_java = application / "runtime/bin/java.exe"
+        if portable_java.is_file():
+            java = portable_java
+            try:
+                provider = prepare_provider()
+            except RuntimeSetupError as error:
+                raise LocalSigningError(str(error)) from error
+        else:
+            java, provider = find_ncalayer()
+        classpath = os.pathsep.join((str(application), str(provider)))
+        environment = os.environ.copy()
+        for variable in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"):
+            environment.pop(variable, None)
         self.responses = Queue()
         self.process = subprocess.Popen(
             [str(java), "-cp", classpath, "IsMptCms"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=subprocess.CREATE_NO_WINDOW, env=environment,
         )
         Thread(target=self._read, daemon=True).start()
         try:
