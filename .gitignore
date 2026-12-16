@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.class
+*.p12
+*.pfx
+*.jks
+*.key
+*.pem
+.env
+.venv/
+build/
+dist/
+*.spec
